@@ -1,125 +1,124 @@
+import os
 import pandas as pd
 import statsmodels.api as sm
 
-in_folder = "data/clean"        # where the input csv files are
-out_folder = "data/results"     # where the results get saved
+IN_FOLDER = "data/clean"
+OUT_FOLDER = "data/results"
+os.makedirs(OUT_FOLDER, exist_ok=True)
 
-commodities = ["gold", "wti", "copper"]
-currencies = ["aud", "cad", "zar", "jpy", "eur"]
-fsi_name = "OFR FSI"
+COMMODITIES = ["gold", "wti", "copper"]
+CURRENCIES = ["aud", "zar", "jpy"]
+FSI_COL = "ofr_fsi"
 
-returns_data = pd.read_csv(f"{in_folder}/market_returns.csv")
-vol_data = pd.read_csv(f"{in_folder}/market_volatility.csv")
-fsi_data = pd.read_csv(f"{in_folder}/FSI_clean.csv")
+# 1. Load and sort datasets by Date
+returns = pd.read_csv(f"{IN_FOLDER}/market_returns.csv")
+vol = pd.read_csv(f"{IN_FOLDER}/market_volatility.csv")
+fsi = pd.read_csv(f"{IN_FOLDER}/FSI_clean.csv")
 
-# make sure the Date column is a real date, and sort oldest to newest
-for data in (returns_data, vol_data, fsi_data):
-    data["Date"] = pd.to_datetime(data["Date"])
-returns = returns_data.sort_values("Date")
-vol = vol_data.sort_values("Date")
+for df in (returns, vol, fsi):
+    df["Date"] = pd.to_datetime(df["Date"])
 
-# keep only the FSI columns we need, drop empty rows and duplicate dates
-FSI = fsi_data[["Date", fsi_name]]
-FSI = FSI.dropna()
-fsi = FSI.drop_duplicates(subset="Date", keep="last").sort_values("Date")
+returns = returns.sort_values("Date")
+vol = vol.sort_values("Date")
 
-# Defining extreme stress days as those where the FSI is above the 95th percentile. We create a new column called "extreme_stress" that is 1 if the FSI is above the cutoff, and 0 otherwise.
-cutoff = fsi[fsi_name].quantile(0.95)
-fsi["extreme_stress"] = (fsi[fsi_name] > cutoff).astype(int)   # 1 = extreme, 0 = other
+# Keep Date and the FSI column (rename if needed)
+fsi = fsi.rename(columns={c: c.strip().lower().replace(" ", "_") for c in fsi.columns if c != "Date"})
+fsi = fsi[["Date", FSI_COL]].dropna().drop_duplicates("Date", keep="last").sort_values("Date")
 
-print("95th percentile cutoff:", round(cutoff, 4))
+# 2. Flag extreme stress days (top 5% of OFR FSI)
+cutoff = fsi[FSI_COL].quantile(0.95)
+fsi["extreme_stress"] = (fsi[FSI_COL] > cutoff).astype(int)
+
+print(f"95th percentile FSI cutoff: {cutoff:.4f}")
 print(fsi["extreme_stress"].value_counts())
 
-data = returns.merge(fsi, on="Date", how="left")
-data = data.merge(vol, on="Date", how="left")
-
-other_days = data[data["extreme_stress"] == 0]
+# Merge into one table
+data = returns.merge(fsi, on="Date", how="left").merge(vol, on="Date", how="left")
+calm_days = data[data["extreme_stress"] == 0]
 stress_days = data[data["extreme_stress"] == 1]
 
-# ---------- Part C1: do returns look different in stress? ----------
-rows = []
-for asset in commodities + currencies:
-    rows.append({
+# 3. Compare returns: calm vs. stress days
+ret_rows = []
+for asset in COMMODITIES + CURRENCIES:
+    ret_rows.append({
         "asset": asset,
-        "other_mean": other_days[asset].mean(),
+        "calm_mean": calm_days[asset].mean(),
         "stress_mean": stress_days[asset].mean(),
-        "other_std": other_days[asset].std(),
+        "mean_diff": stress_days[asset].mean() - calm_days[asset].mean(),
+        "calm_std": calm_days[asset].std(),
         "stress_std": stress_days[asset].std(),
     })
-returns_compare = pd.DataFrame(rows)
-returns_compare["mean_diff"] = returns_compare["stress_mean"] - returns_compare["other_mean"]
-print("\nReturns: other days vs stress days")
+returns_compare = pd.DataFrame(ret_rows)
+print("\nReturns: calm vs. stress")
 print(returns_compare.round(5))
 
-# looks at if currency volatility higher in stress? ----------
-rows = []
-for cur in currencies:
-    col = cur + "_vol_30d"
-    if col in data.columns:            # only if the column exists
-        rows.append({
-            "column": col,
-            "other_mean": other_days[col].mean(),
-            "stress_mean": stress_days[col].mean(),
-        })
-vol_compare = pd.DataFrame(rows)
-print("\nCurrency volatility: other days vs stress days")
+# 4. Compare 30-day currency volatility: calm vs. stress days
+vol_rows = []
+for cur in CURRENCIES:
+    col = f"{cur}_vol_30d"
+    vol_rows.append({
+        "currency": cur,
+        "calm_vol_30d": calm_days[col].mean(),
+        "stress_vol_30d": stress_days[col].mean(),
+        "vol_diff": stress_days[col].mean() - calm_days[col].mean(),
+    })
+vol_compare = pd.DataFrame(vol_rows)
+print("\n30-day currency volatility: calm vs. stress")
 print(vol_compare.round(5))
 
-# Correlations on other days vs stress days 
-rows = []
-for com in commodities:
-    for cur in currencies:
-        a = other_days[[com, cur]].dropna()
-        b = stress_days[[com, cur]].dropna()
-        rows.append({
+# 5. Compare commodity-currency correlations: calm vs. stress days
+corr_rows = []
+for com in COMMODITIES:
+    for cur in CURRENCIES:
+        c_sub = calm_days[[com, cur]].dropna()
+        s_sub = stress_days[[com, cur]].dropna()
+        c_corr = c_sub[com].corr(c_sub[cur])
+        s_corr = s_sub[com].corr(s_sub[cur])
+        corr_rows.append({
             "commodity": com,
             "currency": cur,
-            "days_other": len(a),
-            "days_stress": len(b),
-            "corr_other": a[com].corr(a[cur]),
-            "corr_stress": b[com].corr(b[cur]),})
-        
-corr_compare = pd.DataFrame(rows)
-corr_compare["corr_change"] = corr_compare["corr_stress"] - corr_compare["corr_other"]
-print("\nCorrelations: other days vs stress days")
+            "calm_corr": c_corr,
+            "stress_corr": s_corr,
+            "corr_change": s_corr - c_corr,
+        })
+corr_compare = pd.DataFrame(corr_rows)
+print("\nCorrelations: calm vs. stress")
 print(corr_compare.round(3))
 
-# ---------- Part D: regression with an interaction term ----------
-# currency = a + b*commodity + c*FSI + d*(commodity * FSI)
-# d is the key number: it shows how the commodity-currency link changes as stress rises
-rows = []
-for com in commodities:
-    for cur in currencies:
-        sub = data[[cur, com, fsi_name]].dropna().copy()
-        sub["interaction"] = sub[com] * sub[fsi_name]
+# 6. Interaction regression with HAC (Newey-West) standard errors
+# cur = a + b*commodity + c*FSI + d*(commodity * FSI)
+reg_rows = []
+for com in COMMODITIES:
+    for cur in CURRENCIES:
+        sub = data[[cur, com, FSI_COL]].dropna().copy()
+        sub["interaction"] = sub[com] * sub[FSI_COL]
 
         y = sub[cur]
-        X = sm.add_constant(sub[[com, fsi_name, "interaction"]])
-        model = sm.OLS(y, X).fit()
+        X = sm.add_constant(sub[[com, FSI_COL, "interaction"]])
+        model = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 5})
+        ci_low, ci_high = model.conf_int().loc["interaction"]
 
-        low, high = model.conf_int().loc["interaction"]
-        rows.append({
+        reg_rows.append({
             "commodity": com,
             "currency": cur,
             "n_obs": int(model.nobs),
             "beta_commodity": model.params[com],
-            "gamma_fsi": model.params[fsi_name],
+            "gamma_fsi": model.params[FSI_COL],
             "delta_interaction": model.params["interaction"],
             "p_value_delta": model.pvalues["interaction"],
-            "ci_low": low,
-            "ci_high": high,
+            "ci_low": float(ci_low),
+            "ci_high": float(ci_high),
             "r_squared": model.rsquared,
         })
-regression = pd.DataFrame(rows)
-print("\nInteraction regressions")
+
+regression = pd.DataFrame(reg_rows)
+print("\nInteraction regressions (HAC)")
 print(regression.round(4))
 
-# ---------- save everything ----------
-import os
-os.makedirs(out_folder, exist_ok=True)
-fsi.to_csv(f"{out_folder}/stress_days.csv", index=False)
-returns_compare.to_csv(f"{out_folder}/returns_compare.csv", index=False)
-vol_compare.to_csv(f"{out_folder}/volatility_compare.csv", index=False)
-corr_compare.to_csv(f"{out_folder}/correlation_compare.csv", index=False)
-regression.to_csv(f"{out_folder}/interaction_regressions.csv", index=False)
-print("\nSaved results to", out_folder)
+# 7. Save outputs
+fsi.to_csv(f"{OUT_FOLDER}/stress_days.csv", index=False)
+returns_compare.to_csv(f"{OUT_FOLDER}/returns_compare.csv", index=False)
+vol_compare.to_csv(f"{OUT_FOLDER}/volatility_compare.csv", index=False)
+corr_compare.to_csv(f"{OUT_FOLDER}/correlation_compare.csv", index=False)
+regression.to_csv(f"{OUT_FOLDER}/interaction_regressions.csv", index=False)
+print("\nSaved results to", OUT_FOLDER)
